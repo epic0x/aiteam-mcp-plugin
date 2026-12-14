@@ -428,3 +428,47 @@ def test_all_clears_api_model_lock(monkeypatch, server):
     code, body, _ = call(server, "POST", "/ai/model", {"provider": "a", "model": "b"})
     assert code == 200 and body["sessions_changed"] == 3
     assert store._db.locks[-1][1]["confirmed"] is False
+
+
+class V020DB(FakeDB):
+    """Hermes v0.20 signature: update_session_model(session_id, model, provider=None), no base_url/api_mode."""
+    def update_session_model(self, session_id, model, provider=None):
+        self.models.append((session_id, model, provider))
+        self.row["model_config"].pop("browser_model_lock", None)
+
+
+def test_v020_db_signature_session_and_all(monkeypatch, server):
+    _fake_switch(monkeypatch)
+    import hermes_cli.model_switch as ms
+    monkeypatch.setattr(ms, "persist_model_selection", lambda r, p: None)
+    monkeypatch.setattr(ac, "_load_config", lambda: {})
+    store = FakeStore()
+    store._db = V020DB()
+    runner = SimpleNamespace(session_store=store, _session_model_overrides={})
+    monkeypatch.setattr(ac, "_runner", lambda: runner)
+    code, body, _ = call(server, "POST", "/ai/model", {"provider": "a", "model": "b", "scope": "session",
+                                                     "session_id": "api-1"})
+    assert code == 200 and body["ok"] is True
+    code, body, _ = call(server, "POST", "/ai/model", {"provider": "a", "model": "b"})
+    assert code == 200 and body["ok"] is True
+    assert [m[0] for m in store._db.models] == ["api-1", "api-1"]
+    assert all(m[2] is not None for m in store._db.models)  # provider still passed through
+
+
+def test_update_session_model_helper_passes_new_keywords_and_keeps_inner_errors():
+    seen = {}
+    class V021:
+        def update_session_model(self, session_id, model, provider=None, base_url=None, api_mode=None):
+            seen.update(provider=provider, base_url=base_url, api_mode=api_mode)
+    ac._update_session_model(V021(), "s", "m", provider="p", base_url="u", api_mode="x")
+    assert seen == {"provider": "p", "base_url": "u", "api_mode": "x"}
+    class Kw:
+        def update_session_model(self, session_id, model, **kw):
+            seen.clear(); seen.update(kw)
+    ac._update_session_model(Kw(), "s", "m", provider="p", base_url="u", api_mode="x")
+    assert seen == {"provider": "p", "base_url": "u", "api_mode": "x"}
+    class Broken:
+        def update_session_model(self, session_id, model, provider=None):
+            raise TypeError("inner failure")
+    with pytest.raises(TypeError, match="inner failure"):
+        ac._update_session_model(Broken(), "s", "m", provider="p", base_url="u", api_mode="x")

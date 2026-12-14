@@ -21,6 +21,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import inspect
 import json
 import logging
 import os
@@ -176,6 +177,22 @@ API_SOURCES = ("api_server", "hermes_browser", "browser", "desktop", "dashboard"
 
 def _state_db(runner):
     return getattr(getattr(runner, "session_store", None), "_db", None)
+
+
+def _update_session_model(db, session_id: str, model: str, **kwargs) -> None:
+    """Call db.update_session_model with only the keywords this Hermes version accepts.
+
+    Hermes v0.20 takes (session_id, model, provider=None); v0.21 adds base_url and api_mode.
+    The signature is checked up front, so a TypeError raised inside the DB method still surfaces.
+    """
+    method = db.update_session_model
+    try:
+        params = inspect.signature(method).parameters
+    except (TypeError, ValueError):  # signature not introspectable: pass everything through
+        params = None
+    if params is not None and not any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        kwargs = {k: v for k, v in kwargs.items() if k in params}
+    method(session_id, model, **kwargs)
 
 
 def _api_sessions(runner) -> List[dict]:
@@ -358,8 +375,8 @@ def set_model(body: dict) -> dict:
             row = db.get_session(entry.session_id)
             # Hermes update_session_model intentionally clears browser_model_lock. Write that
             # metadata first, then install the confirmed API lock, never the other way around.
-            db.update_session_model(entry.session_id, result.new_model, provider=result.target_provider,
-                                    base_url=result.base_url, api_mode=result.api_mode)
+            _update_session_model(db, entry.session_id, result.new_model, provider=result.target_provider,
+                                  base_url=result.base_url, api_mode=result.api_mode)
             if row and row.get("source") in API_SOURCES:
                 db.update_session_runtime_lock(entry.session_id, model=result.new_model,
                     provider=result.target_provider, route_source="raw_request", confirmed=True)
@@ -395,8 +412,8 @@ def set_model(body: dict) -> dict:
             if _api_lock(row):
                 db.update_session_runtime_lock(row["id"], model=result.new_model,
                     provider=result.target_provider, route_source="raw_request", confirmed=False)
-            db.update_session_model(row["id"], result.new_model, provider=result.target_provider,
-                                    base_url=result.base_url, api_mode=result.api_mode)
+            _update_session_model(db, row["id"], result.new_model, provider=result.target_provider,
+                                  base_url=result.base_url, api_mode=result.api_mode)
             changed_ids.add(row["id"])
         changed = len(changed_ids)
     return {"ok": True, "scope": "all", "provider": result.target_provider, "model": result.new_model,
